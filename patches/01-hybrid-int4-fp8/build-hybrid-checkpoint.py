@@ -10,6 +10,10 @@ Result: a checkpoint that is ~9 GB smaller than the GPTQ-INT4 original
 while using properly calibrated FP8 scales (not naive cast), yielding
 better decode throughput on bandwidth-limited hardware.
 
+The converter handles the indexed main model shards only. If the source has
+`model_extra_tensors.safetensors`, run `add-mtp-weights.py` after conversion
+to copy and register the MTP tensors. The script prints the exact command.
+
 NOTE: Requires the hybrid FP8 dispatch patch from https://github.com/rmstxrx/vllm/tree/v0.17.1-hybrid-fp8
 
 Usage:
@@ -22,6 +26,7 @@ Usage:
 import argparse
 import json
 import logging
+import shlex
 import shutil
 from pathlib import Path
 
@@ -32,6 +37,25 @@ from safetensors.torch import load_file, save_file
 
 
 logger = logging.getLogger(__name__)
+
+
+def get_mtp_follow_up_command(gptq_dir: Path, output_dir: Path) -> str | None:
+    """Return the required MTP registration command when extra weights exist."""
+    mtp_file = gptq_dir / "model_extra_tensors.safetensors"
+    if not mtp_file.is_file():
+        return None
+
+    helper = Path(__file__).resolve().parents[1] / "02-mtp-speculative/add-mtp-weights.py"
+    return " ".join(
+        (
+            "python",
+            shlex.quote(str(helper)),
+            "--source",
+            shlex.quote(str(gptq_dir)),
+            "--target",
+            shlex.quote(str(output_dir)),
+        )
+    )
 
 
 def get_fp8_non_expert_manifest(fp8_repo: str) -> dict[str, str]:
@@ -397,6 +421,16 @@ def main() -> int:
     logger.info("  Output:      %s", output_dir)
     logger.info("")
 
+    mtp_follow_up = get_mtp_follow_up_command(gptq_dir, output_dir)
+    if mtp_follow_up:
+        logger.warning(
+            "WARNING: MTP extra weights detected. This converter intentionally "
+            "processes only the main checkpoint shards. install.sh registers MTP "
+            "weights automatically in Step 2; manual builds must run after conversion:\n  %s",
+            mtp_follow_up,
+        )
+        logger.info("")
+
     # Step 1: Get manifest of non-expert tensors from FP8 checkpoint
     logger.info("[1/5] Fetching FP8 tensor manifest...")
     fp8_manifest = get_fp8_non_expert_manifest(args.fp8_repo)
@@ -456,6 +490,8 @@ def main() -> int:
     logger.info("  Scale tensors added:           %d", added)
     logger.info("  Bytes saved:                   %.2f GB", saved / 1e9)
     logger.info("  Output: %s", output_dir)
+    if mtp_follow_up:
+        logger.warning("NEXT STEP REQUIRED for MTP speculative decoding:\n  %s", mtp_follow_up)
     return 0
 
 

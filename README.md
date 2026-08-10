@@ -26,9 +26,27 @@ Optimizations for Qwen3.5-122B-A10B inference on a single NVIDIA DGX Spark from 
 | + MTP-2 Speculative Decoding | **38.4** | +35.7% | step 2 |
 | **v2** (+ INT8 LM Head v2) | **51** | **+80%** | **`Dockerfile.v2`** |
 | **v2.4** (+ `@triton.autotune` on LM Head + vLLM PR #38325 swapAB FP8 SM120, both default-on since 2026-05-09) | **52** (54.9 LongCode peak) | **+82%** | `./install.sh` (default) |
+| **v2.6** (stable CUDA 13.0 dependency set + reliability fixes) | **52** (unchanged) | **+82%** | `./install.sh` (default) |
 | v2-tq (+ TurboQuant KV Cache) | 39 | +38% | `Dockerfile.v2-tq` |
 
 The same optimizations also work with Qwen3.5-35B-A3B (same architecture, smaller): **112 tok/s**.
+
+### v2.6 maintenance release
+
+v2.6 keeps the tested vLLM and performance patches frozen while making fresh
+builds reproducible again:
+
+- replaces expired nightly PyTorch wheels with a pinned stable CUDA 13.0 set;
+- pins FlashInfer 0.6.11 from checksummed official release wheels instead of
+  the incompatible rolling upstream alias;
+- freezes the known-compatible FastAPI routing stack used by vLLM 0.19;
+- prevents CPU-only Torch replacement and verifies `libtorch_cuda.so` plus
+  `vllm._C` before an image is accepted;
+- backports the warning-only FLA fix for valid short prompts;
+- makes the required MTP registration step explicit for manual hybrid builds;
+- documents thinking and non-thinking API requests separately.
+
+No inference kernels or model arithmetic changed in this maintenance release.
 
 > **About the v2.4 numbers** (5 runs × 2 sub-runs = 10 sub-runs, n=50 prompt measurements, `bench_qwen35.sh` 2026-05-09):
 >
@@ -62,7 +80,7 @@ All optimizations are independent — pick what you need:
 | Path | Steps | tok/s | What you get |
 |---|---|---|---|
 | **MTP only** (easiest) | 0 → 2 → 3 → 4 → 5 | ~44 | MTP-2 + INT8 LM Head, no hybrid |
-| **Full v2.4** (recommended, default) | 0 → 1 → 2 → 3 → 4 → 5 | **52** (54.9 LongCode peak) | All wonderwork v2 optimizations + LM-Head `@triton.autotune` + vLLM PR #38325 swapAB FP8 SM120 cherry-pick (both default-on since 2026-05-09). |
+| **Full v2.6** (recommended, default) | 0 → 1 → 2 → 3 → 4 → 5 | **52** (54.9 LongCode peak) | v2.4 performance stack plus stable CUDA 13.0 dependencies and v2.6 reliability fixes. |
 
 > **First-time builds take ~30-60 min** because vLLM has no prebuilt SM121 wheels — Step 3 NVCC-compiles the entire vLLM C extension. PR #38325 is baked into that build at zero extra time cost. Subsequent re-runs of `install.sh` skip Step 3 if the image is cached (~3 min total).
 >
@@ -95,10 +113,22 @@ Useful flags:
                              # build or you want to reuse a pristine vllm-sm121
                              # cache without the ~30-60 min recompile. Costs the
                              # +0.76% marginal contribution from PR #38325.
+./install.sh --build-images-only  # skip 122B model preparation and verify only
+                                  # the images; use a smaller model for runtime QA
 ./install.sh --help          # full flag reference
 ```
 
-If you prefer to do it step-by-step manually (or want to understand what the script does), follow Steps 0-4 below — the script runs exactly the same commands.
+For an isolated validation build that does not replace existing image tags:
+
+```bash
+SM121_IMAGE=vllm-sm121-v26-test \
+FINAL_IMAGE=vllm-qwen35-v26-test \
+  ./install.sh --build-images-only
+```
+
+If you prefer to understand the workflow, follow Steps 0-4 below. The automated
+installer adds fail-closed dependency and runtime validation around these same
+steps and is the supported path for a v2.6 build.
 
 Out of scope for `install.sh`: the TurboQuant variant (see "Optional: TurboQuant KV Cache Compression" later) and the runtime Step 6 benchmark.
 
@@ -152,9 +182,15 @@ python patches/01-hybrid-int4-fp8/build-hybrid-checkpoint.py \
 
 Takes ~20 minutes. Output: ~71 GB. If you skip this step, use `$INTEL_DIR` as your model path in step 2 and 4.
 
+> **MTP is not included by this converter alone.** If
+> `model_extra_tensors.safetensors` is present, the script prints the exact
+> `add-mtp-weights.py` command at startup and completion. Continue with Step 2
+> before launching speculative decoding. `install.sh` performs Step 2
+> automatically.
+
 ### Step 2: Add MTP weights
 
-Intel AutoRound ships `model_extra_tensors.safetensors` (4.8 GB, 785 MTP tensors) but **does not list them** in `model.safetensors.index.json`. The file is physically present, but vLLM reads the index to discover weights — so it never sees the MTP head. This script copies the file (if needed) and **adds the 785 tensor mappings to the index**, so vLLM loads them for speculative decoding.
+Intel AutoRound ships `model_extra_tensors.safetensors` (4.8 GB, 785 MTP tensors) as a separate shard. The hybrid converter rebuilds its target index from the main model shards, so this extra shard must be copied and registered afterward. This script copies the file (if needed) and **adds the 785 tensor mappings to the target index**, so vLLM loads them for speculative decoding.
 
 ```bash
 # Target = hybrid checkpoint (step 1) or original Intel dir (if skipping step 1)
@@ -183,15 +219,15 @@ git checkout 49d6d9fefd7cd05e63af8b28e4b514e9d30d249f
 sed -i '/# TEMPORARY PATCH for broken FP8 kernels/,/&& rm pr35568.diff/d' Dockerfile
 sed -i '/# TEMPORARY PATCH for broken compilation/,/&& rm pr38919.diff/d' Dockerfile
 
-# Pin PyTorch nightly versions in BOTH stages. The upstream Dockerfile runs
+# Pin stable PyTorch CUDA versions in BOTH stages. The upstream Dockerfile runs
 # `uv pip install torch torchvision torchaudio triton ...` twice (builder
 # stage ~L50 and runner stage ~L311). Without a pin, those two invocations
-# resolve independently and can pull two different nightlies on the same
-# calendar day — which bakes an ABI mismatch into the image. Symptom:
+# resolve independently and can bake an ABI mismatch into the image. Symptom:
 # `ImportError: undefined symbol: _ZN2at4cuda24getCurrentCUDABlasHandleEv`
 # at startup (PyTorch changed the signature of at::cuda::getCurrentCUDABlasHandle
-# between nightlies, so vllm/_C.abi3.so and libtorch_cuda.so disagree).
-sed -i 's|uv pip install torch torchvision torchaudio triton --index-url https://download.pytorch.org/whl/nightly/cu130|uv pip install torch==2.12.0.dev20260408+cu130 torchvision==0.27.0.dev20260408+cu130 torchaudio==2.11.0.dev20260408+cu130 triton --index-url https://download.pytorch.org/whl/nightly/cu130|g' Dockerfile
+# between builds, so vllm/_C.abi3.so and libtorch_cuda.so disagree). The
+# longer timeout covers large aarch64 wheel downloads without host networking.
+sed -i 's|uv pip install torch torchvision torchaudio triton --index-url https://download.pytorch.org/whl/nightly/cu130|UV_HTTP_TIMEOUT=300 uv pip install torch==2.12.0+cu130 torchvision==0.27.0+cu130 torchaudio==2.11.0+cu130 triton==3.7.0 --index-url https://download.pytorch.org/whl/cu130|g' Dockerfile
 
 # Cherry-pick vLLM PR #38325 (swapAB SM120 CUTLASS blockwise FP8 GEMM)
 # — adds ~+0.76% throughput on shared_expert decode. SKIP this if you want
@@ -218,11 +254,27 @@ This takes 30-60 minutes (compiles PyTorch + FlashInfer + Triton for SM121).
 >
 > **Why the two "TEMPORARY PATCH" `sed` commands:** the upstream Dockerfile at `49d6d9f` has two hardcoded `RUN curl ... .diff | git apply` blocks that pull vLLM PRs 35568 and 38919 live from GitHub. Both PRs target bugs in `main`, not in `v0.19.0`, and both were force-pushed after our original 2026-04-04 build, so their current diffs no longer apply to `v0.19.0` (they reference files moved under `csrc/libtorch_stable/` which didn't exist yet at that path in `v0.19.0`). We verified via MD5 comparison that `marlin_utils.py` inside our reference image is byte-identical to pristine `v0.19.0` — i.e. PR 35568 was never actually applied to our image in the first place. Removing the two blocks reproduces the original build.
 >
-> **Why the torch pin `sed` command:** the upstream Dockerfile runs `uv pip install torch torchvision torchaudio triton ...` twice — once in the `vllm-builder` stage (where vLLM's C extension `_C.abi3.so` is compiled against whatever torch nightly happens to resolve) and again in the runner stage (where the final torch that ships in the image is installed). PyTorch nightlies can change function signatures between consecutive days — a real observed example is `at::cuda::getCurrentCUDABlasHandle` gaining a `bool` parameter, changing the mangled symbol from `...Ev` to `...Eb`. When the two stages land on different nightlies, the final image imports vLLM against a torch that no longer exports the symbol vLLM was linked against, and the server dies at startup with `ImportError: undefined symbol: _ZN2at4cuda24getCurrentCUDABlasHandleEv`. Pinning both invocations to the same nightly date eliminates the drift. `triton` is intentionally left unpinned — it's a JIT compiler with no C++ ABI coupling to `libtorch`, and the nightly index uses git-hash versions for it.
->
-> **If the pinned wheels are gone:** PyTorch nightly wheels have a finite retention (roughly 2 weeks for torchvision/torchaudio, ~35 days for torch). If `2.12.0.dev20260408+cu130` is no longer on `https://download.pytorch.org/whl/nightly/cu130/`, change the date in the sed command to any newer available nightly — the critical requirement is that **all three packages use the same date** so both stages get a consistent torch ABI. Verify with `curl -s https://download.pytorch.org/whl/nightly/cu130/torch/ | grep <date>` before rebuilding.
+> **Why the torch pin `sed` command:** the upstream Dockerfile installs the
+> dependency set twice — once where vLLM's C extension is compiled and again
+> in the runner image. v2.6 uses the exact stable CUDA 13.0 package set in both
+> stages. Unlike date-stamped nightly artifacts, these wheels are published on
+> the retained stable index. `install.sh` also prevents later dependency
+> resolution from replacing CUDA Torch with a CPU wheel or upgrading past the
+> compatible FastAPI route implementation, then verifies
+> `libtorch_cuda.so` and imports `vllm._C` before accepting the image.
 
-> **Version pinning:** Tested and verified with **vLLM 0.19.1** (exact build: `0.19.1.dev0+g2a69949bd.d20260404`, commit `2a69949bd`, eugr/spark-vllm-docker commit `49d6d9f`) against **PyTorch `2.12.0.dev20260408+cu130`** (matching `torchvision 0.27.0.dev20260408+cu130` and `torchaudio 2.11.0.dev20260408+cu130`). Patches are version-specific — **do not use with other vLLM versions** without re-testing. vLLM releases frequently and internal APIs change between minor versions.
+> **Version pinning:** Tested and verified with **vLLM 0.19.1** (exact build:
+> `0.19.1.dev0+g2a69949bd.d20260404`, commit `2a69949bd`,
+> spark-vllm-docker commit `49d6d9f`) against **PyTorch `2.12.0+cu130`**,
+> **torchvision `0.27.0+cu130`**, **torchaudio `2.11.0+cu130`**, and
+> **Triton `3.7.0`**, and **FlashInfer `0.6.11`**. Patches are version-specific — **do not use with other
+> vLLM versions** without re-testing.
+
+> A direct manual Dockerfile build must also preserve CUDA Torch and the known
+> compatible FastAPI stack during later wheel and Ray installation steps.
+> `install.sh` applies those resolver overrides and verifies the resulting
+> runtime automatically; use it instead of the abbreviated manual sequence for
+> a release-equivalent v2.6 image.
 
 ### Step 4: Build v2 image
 
@@ -260,6 +312,42 @@ curl http://localhost:8000/v1/chat/completions \
   -d '{"model":"qwen","messages":[{"role":"user","content":"Hello!"}],"max_tokens":256}'
 ```
 
+#### Thinking and non-thinking requests
+
+Qwen3.5 enables thinking by default. `--reasoning-parser qwen3` does not turn
+thinking on or off; it separates the model's `<think>...</think>` output into
+the API `reasoning` field. If the parser is omitted while thinking remains
+enabled, raw reasoning text and the closing `</think>` tag can appear in
+`content`.
+
+Keep the parser enabled for thinking requests:
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model":"qwen",
+    "messages":[{"role":"user","content":"Explain TCP and UDP."}],
+    "max_tokens":512
+  }'
+```
+
+Disable thinking per request when only the final answer is wanted:
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model":"qwen",
+    "messages":[{"role":"user","content":"Explain TCP and UDP."}],
+    "chat_template_kwargs":{"enable_thinking":false},
+    "max_tokens":512
+  }'
+```
+
+Per-request control preserves both use cases and avoids changing the model's
+global default for every client.
+
 ### Step 6: Benchmark
 
 ```bash
@@ -291,6 +379,7 @@ docker run -it --name vllm-qwen35 \
   --host 0.0.0.0 \
   --load-format fastsafetensors \
   --attention-backend FLASHINFER \
+  --reasoning-parser qwen3 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":2}' \
   --enable-chunked-prefill \
   --enable-auto-tool-choice \
@@ -314,6 +403,7 @@ Notable flags in this example:
 | `--host 0.0.0.0` | Listen on all interfaces (LAN access) |
 | `--load-format fastsafetensors` | Faster checkpoint loading |
 | `--enable-chunked-prefill` | Better TTFT on long prompts |
+| `--reasoning-parser qwen3` | Routes thinking tokens to the API `reasoning` field; does not enable or disable thinking |
 | `--enable-auto-tool-choice --tool-call-parser ...` | Agent/tool-calling support (see note below) |
 | `--override-generation-config '{...}'` | Server-side sampling defaults |
 
@@ -339,7 +429,11 @@ For Qwen3.5-122B (this project), use `--tool-call-parser qwen3_xml`. The example
 | `health` returns nothing | Wait. It takes ~13 min on first launch (weights load ~10 min + compile/warmup ~2.5 min + graph capture ~30s). Cached re-launches: ~5-7 min. |
 | Garbage output | Ensure patched image, not vanilla vLLM |
 | OOM at startup | Lower `--gpu-memory-utilization` to 0.85 |
-| `content: null` | Normal for thinking models. Response is in `reasoning` field. |
+| `content: null` with a populated `reasoning` field | The model is still thinking or exhausted `max_tokens` before its final answer. Increase the token limit, or send `"chat_template_kwargs":{"enable_thinking":false}` for a non-thinking response. |
+| Raw reasoning or a trailing `</think>` appears in `content` | Thinking is enabled but `--reasoning-parser qwen3` was omitted. Add the parser, or disable thinking per request with `chat_template_kwargs.enable_thinking=false`. |
+| `Input tensor shape suggests potential format mismatch` | Rebuild the final image with v2.6. Earlier images contain a false-positive FLA warning for valid short prompts; tensor computation is unaffected. |
+| `ImportError: libtorch_cuda.so` | Rebuild with v2.6 stable CUDA wheels. The installer pins CUDA Torch through later dependency resolution and verifies `libtorch_cuda.so` plus `vllm._C` before accepting the image. |
+| Resolver reports `flashinfer-python` and `vllm` are incompatible | A rolling upstream FlashInfer asset moved beyond vLLM 0.19's cuDNN frontend range. Use the v2.6 installer; it downloads the checksummed official FlashInfer 0.6.11 wheel set. |
 | Only ~38 tok/s | Check `--speculative-config` has `num_speculative_tokens:2` |
 | Stale Triton cache after rebuild | `docker exec <name> rm -rf /root/.cache/triton` and restart |
 | MTP doesn't work with PyTorch backend | MTP requires FlashInfer backend (`--attention-backend FLASHINFER`). PyTorch backend is not supported. Also check vLLM version — MTP had bugs in pre-0.19 versions ([#36843](https://github.com/vllm-project/vllm/issues/36843), [#36917](https://github.com/vllm-project/vllm/issues/36917)). |
@@ -363,20 +457,27 @@ These exact versions were used for all benchmarks. Mismatched versions may cause
 | Component | Version |
 |---|---|
 | **vLLM** | `0.19.1.dev0+g2a69949bd.d20260404` (commit `2a69949bd`) |
-| **PyTorch** | `2.12.0.dev20260408+cu130` |
-| **torchvision** | `0.27.0.dev20260408+cu130` |
-| **torchaudio** | `2.11.0.dev20260408+cu130` |
+| **PyTorch** | `2.12.0+cu130` |
+| **torchvision** | `0.27.0+cu130` |
+| **torchaudio** | `2.11.0+cu130` |
 | **CUDA Toolkit** | 13.2 (V13.2.51) |
 | **CUDA (torch)** | 13.0 |
-| **FlashInfer** | 0.6.7 |
-| **Triton** | `3.7.0+git282c8251` |
+| **FlashInfer** | `0.6.11` (`flashinfer-jit-cache 0.6.11+cu130`) |
+| **Triton** | `3.7.0` |
+| **FastAPI** | `0.136.1` |
+| **Starlette** | `0.52.1` |
+| **prometheus-fastapi-instrumentator** | `7.1.0` |
 | **Python** | 3.12.3 |
 | **OS** | Ubuntu 24.04.4 LTS (aarch64) |
 | **Build flags** | `TORCH_CUDA_ARCH_LIST=12.1a` `FLASHINFER_CUDA_ARCH_LIST=12.1a` |
-| **Repo HEAD** | master tip — `bd16c23` (autotune default-on, +1.2%), `daf7d34` (PR #38325 plumbing), and the default-on flip. Bake order: wonderwork v2 (`4b0f284`) → autotune → PR #38325 baked into `vllm-sm121:latest` build. |
+| **Release** | v2.6 maintenance dependency and reliability update; v2.4 performance stack unchanged |
 | **Anchors back-out** | `--no-pr38325` rebuilds without PR #38325 (loses +0.76%, keeps autotune); ad-hoc reverts of `bd16c23` are possible but not exposed as a flag (autotune is byte-identical arithmetic, no quality risk) |
 
-> **Why all three torch packages are pinned to the same date:** PyTorch, torchvision, and torchaudio are released together every night but are separate packages on the nightly index. The eugr base image installs all three via `uv pip install torch torchvision torchaudio triton ...` in two different build stages. Without an explicit pin, the two invocations can land on different nightlies (e.g., builder pulls `dev20260411` while runner pulls `dev20260412`), which bakes an ABI mismatch into the final image — the vLLM C extension ends up linked against a torch that no longer exports the symbols it was compiled against. `install.sh` enforces the pin automatically; a manual build must reproduce the `sed` command in Step 3.
+> **Why the complete package set is pinned:** the base image resolves PyTorch,
+> torchvision, torchaudio, and Triton independently in the builder and runner
+> stages. Exact stable CUDA 13.0 versions keep the two stages ABI-identical and
+> avoid expiry of nightly artifacts. A manual build must reproduce the Step 3
+> replacement.
 
 ## Prerequisites
 
@@ -774,23 +875,27 @@ We tested 20+ optimization approaches across speculative decoding, quantization,
 │   │   └── add-mtp-weights.py               # Register MTP weights in model index
 │   ├── 03-int8-lm-head/
 │   │   └── patch_int8_lmhead.py             # INT8 LM Head v2 (baked into image at build time)
-│   └── 04-turboquant/                       # Optional: TurboQuant KV cache
-│       ├── generate_tq_metadata.py           # Generate turboquant_kv.json
-│       ├── kv_cache_interface.py            # TQ-aware KV cache interface
-│       ├── patch_turboquant_v2.py           # Main TQ patch script
-│       ├── turboquant_kv_cache.py           # TQ layout, pack/unpack, codebooks
-│       ├── turboquant_metadata.py           # Per-layer TQ config + JSON
-│       ├── triton_turboquant_decode.py      # Triton decode attention kernel
-│       ├── triton_turboquant_kv_update.py   # Triton encode (compress) kernel
-│       ├── selector.py                      # TQ-aware attention backend selector
-│       ├── triton_attn.py                   # Modified Triton attention backend
-│       └── cuda_tq_fused/                   # Experimental: CUDA fused kernel
-│           ├── tq_fused_decode.cu           # CUDA kernel (v8, SM121)
-│           ├── tq_fused_decode.py           # Python wrapper + Hadamard transforms
-│           ├── setup.py                     # CUDAExtension build
-│           ├── lab_2_debug.py               # Correctness verification
-│           ├── lab_2_perf.py                # Performance benchmark
-│           └── lab_2_tq_fused_bench.py      # Full benchmark suite
+│   ├── 04-turboquant/                       # Optional: TurboQuant KV cache
+│   │   ├── generate_tq_metadata.py           # Generate turboquant_kv.json
+│   │   ├── kv_cache_interface.py            # TQ-aware KV cache interface
+│   │   ├── patch_turboquant_v2.py           # Main TQ patch script
+│   │   ├── turboquant_kv_cache.py           # TQ layout, pack/unpack, codebooks
+│   │   ├── turboquant_metadata.py           # Per-layer TQ config + JSON
+│   │   ├── triton_turboquant_decode.py      # Triton decode attention kernel
+│   │   ├── triton_turboquant_kv_update.py   # Triton encode (compress) kernel
+│   │   ├── selector.py                      # TQ-aware attention backend selector
+│   │   ├── triton_attn.py                   # Modified Triton attention backend
+│   │   └── cuda_tq_fused/                   # Experimental: CUDA fused kernel
+│   │       ├── tq_fused_decode.cu           # CUDA kernel (v8, SM121)
+│   │       ├── tq_fused_decode.py           # Python wrapper + Hadamard transforms
+│   │       ├── setup.py                     # CUDAExtension build
+│   │       ├── lab_2_debug.py               # Correctness verification
+│   │       ├── lab_2_perf.py                # Performance benchmark
+│   │       └── lab_2_tq_fused_bench.py      # Full benchmark suite
+│   └── 06-fla-shape-warning/
+│       └── patch_fla_shape_warning.py        # Remove false short-prompt layout warnings
+├── tests/
+│   └── test_release_v26.py                   # Maintenance release regressions
 ├── docker/
 │   ├── Dockerfile.v2                        # Main: vLLM + hybrid + INT8 LM Head (baked in)
 │   └── Dockerfile.v2-tq                     # Optional: + TurboQuant (baked in)

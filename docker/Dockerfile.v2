@@ -34,6 +34,8 @@
 ARG VLLM_BASE=vllm-sm121:latest
 FROM ${VLLM_BASE}
 
+LABEL org.opencontainers.image.version="2.6"
+
 # Patch 1: Hybrid INT4+FP8 dispatch for shared expert dense layers
 COPY patches/01-hybrid-int4-fp8/inc.py \
      /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/quantization/inc.py
@@ -44,6 +46,22 @@ COPY patches/01-hybrid-int4-fp8/inc.py \
 COPY patches/03-int8-lm-head/patch_int8_lmhead.py /opt/patches/patch_int8_lmhead.py
 RUN python3 /opt/patches/patch_int8_lmhead.py \
  && grep -q DGX_SPARK_INT8_LMHEAD_V2 /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/logits_processor.py
+
+# Patch 3: remove false FLA layout warnings for valid short prompts. This is a
+# warning-only upstream backport; the tensor operations are unchanged.
+COPY patches/06-fla-shape-warning/patch_fla_shape_warning.py \
+     /opt/patches/patch_fla_shape_warning.py
+RUN python3 /opt/patches/patch_fla_shape_warning.py \
+      --vllm-root /usr/local/lib/python3.12/dist-packages/vllm \
+ && ! grep -R "Input tensor shape suggests potential format mismatch" \
+      /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/fla/ops
+
+# Refuse a base image where a later dependency resolution replaced CUDA Torch
+# with a CPU build. The installer performs the vllm._C import separately in a
+# post-build container with GPU access; Docker build stages do not expose
+# libcuda.so.1.
+RUN python3 -c "from pathlib import Path; import torch; lib = Path(torch.__file__).parent / 'lib/libtorch_cuda.so'; assert torch.version.cuda, f'CPU-only torch: {torch.__version__}'; assert lib.is_file(), f'missing {lib}'; print(f'CUDA torch files verified: {torch.__version__} (CUDA {torch.version.cuda})')"
+RUN python3 -c "import importlib.metadata as m, fastapi, starlette; actual = (fastapi.__version__, starlette.__version__, m.version('prometheus-fastapi-instrumentator')); expected = ('0.136.1', '0.52.1', '7.1.0'); assert actual == expected, f'API dependency mismatch: {actual} != {expected}'; print(f'API dependencies verified: {actual}')"
 
 ENTRYPOINT ["vllm"]
 CMD ["serve", "--help"]

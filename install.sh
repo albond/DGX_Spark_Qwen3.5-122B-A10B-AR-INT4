@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# install.sh — automated build pipeline for DGX_Spark Qwen3.5-122B v2 (Steps 0-4).
+# install.sh — automated build pipeline for DGX_Spark Qwen3.5-122B v2.6 (Steps 0-4).
 #
 # Walks through the Quick Start of README.md from a fresh clone:
 #   0. Download Intel/Qwen3.5-122B-A10B-int4-AutoRound (~75 GB if not cached)
@@ -30,6 +30,11 @@
 #                    if the patch breaks your build, or you want to reuse an
 #                    existing pristine `vllm-sm121:latest` cache without the
 #                    full ~30-60 min NVCC recompile.
+#   --build-images-only
+#                    Skip model download, hybrid conversion, and MTP registration.
+#                    Build and verify only the base and final images. This is
+#                    useful for release validation with a smaller model and
+#                    always disables Step 5 launch.
 #   --launch         After build, automatically launch the container (Step 5).
 #                    Default: prompts interactively. With --launch, no prompt.
 #   --no-launch      Never launch, never prompt. Useful for CI / unattended runs.
@@ -46,30 +51,47 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SPARK_VLLM_DIR="${PROJECT_DIR}/spark-vllm-docker"
 HYBRID_DIR="${HOME}/models/qwen35-122b-hybrid-int4fp8"
 SPARK_VLLM_PIN="49d6d9fefd7cd05e63af8b28e4b514e9d30d249f"
+RELEASE_VERSION="2.6"
 
-# Frozen PyTorch nightly versions — these MUST be identical to what's inside
-# our reference vllm-qwen35-v2:latest image. Upstream eugr/spark-vllm-docker
-# does two separate `uv pip install torch ...` calls (builder stage ~line 50
-# and runner stage ~line 311). Without pins, those two calls can pull two
-# different nightlies on the same day, producing an ABI mismatch between
-# vllm/_C.abi3.so and libtorch_cuda.so. The observed failure mode is a fatal
-# ImportError at startup: "undefined symbol: _ZN2at4cuda24getCurrentCUDABlasHandleEv".
-# Pinning both stages to the same date eliminates the drift.
-TORCH_NIGHTLY_DATE="20260408"
-TORCH_VERSION="2.12.0.dev${TORCH_NIGHTLY_DATE}+cu130"
-TORCHVISION_VERSION="0.27.0.dev${TORCH_NIGHTLY_DATE}+cu130"
-TORCHAUDIO_VERSION="2.11.0.dev${TORCH_NIGHTLY_DATE}+cu130"
+# Frozen stable CUDA 13.0 packages. These exact aarch64 wheels remain available
+# on the stable PyTorch index, unlike date-stamped nightly wheels that are
+# periodically removed. Both upstream build stages must use the same versions:
+# vLLM's compiled extension and the final runtime must link against one ABI.
+TORCH_VERSION="2.12.0+cu130"
+TORCHVISION_VERSION="0.27.0+cu130"
+TORCHAUDIO_VERSION="2.11.0+cu130"
+TRITON_VERSION="3.7.0"
+TORCH_INDEX_URL="https://download.pytorch.org/whl/cu130"
+UV_HTTP_TIMEOUT_SECONDS="300"
+FASTAPI_VERSION="0.136.1"
+STARLETTE_VERSION="0.52.1"
+PROMETHEUS_INSTRUMENTATOR_VERSION="7.1.0"
+
+# FlashInfer 0.6.11 is the last tested release whose cuDNN frontend range is
+# compatible with vLLM 0.19.0. Do not use spark-vllm-docker's rolling
+# `prebuilt-flashinfer-current` alias: it can move to an incompatible release.
+FLASHINFER_VERSION="0.6.11"
+FLASHINFER_JIT_VERSION="0.6.11+cu130"
+FLASHINFER_RELEASE_URL="https://github.com/flashinfer-ai/flashinfer/releases/download/v${FLASHINFER_VERSION}"
+FLASHINFER_CUBIN_WHEEL="flashinfer_cubin-${FLASHINFER_VERSION}-py3-none-any.whl"
+FLASHINFER_CUBIN_SHA256="f472c055978fe99e36b8aad9ca031cccdfec9e1bb556800f7bc107ddb314f9e2"
+FLASHINFER_JIT_WHEEL="flashinfer_jit_cache-${FLASHINFER_JIT_VERSION}-cp39-abi3-manylinux_2_28_aarch64.whl"
+FLASHINFER_JIT_SHA256="cfbf4a14e42135c786ff3cf11ff2ccd7642556bb8a3223875143445b1e025e70"
+FLASHINFER_PYTHON_WHEEL="flashinfer_python-${FLASHINFER_VERSION}-py3-none-any.whl"
+FLASHINFER_PYTHON_SHA256="6f8db337a869ddb2ae08bbefe2368055854b626f9a22b7765080fe15ebcc8548"
 
 # ── Flags ─────────────────────────────────────────────────────────────────────
 NO_CACHE=0
 WITH_PR38325=1   # default ON since 2026-05-09 — PR #38325 gives ~+0.76% with
                  # zero extra build time on fresh installs (vLLM is rebuilt
                  # for SM121 either way). Set to 0 with --no-pr38325 to skip.
+BUILD_IMAGES_ONLY=0
 LAUNCH_MODE="prompt"   # prompt | yes | no
 for arg in "$@"; do
     case "$arg" in
         --no-cache)     NO_CACHE=1 ;;
         --no-pr38325)   WITH_PR38325=0 ;;
+        --build-images-only) BUILD_IMAGES_ONLY=1 ;;
         --launch)       LAUNCH_MODE="yes" ;;
         --no-launch)    LAUNCH_MODE="no" ;;
         -h|--help)
@@ -80,12 +102,20 @@ for arg in "$@"; do
     esac
 done
 
-# Single image name regardless of PR choice — the patch is baked INTO
-# vllm-sm121:latest (default) or omitted if --no-pr38325. The same name
-# is used either way, so existing callers (`docker run vllm-qwen35-v2 ...`)
-# don't change. Existing users with a pre-PR vllm-sm121:latest cached must
-# pass --no-cache to actually rebuild and pick up PR #38325.
-SM121_IMAGE="vllm-sm121"
+if [ "$BUILD_IMAGES_ONLY" = 1 ]; then
+    if [ "$LAUNCH_MODE" = "yes" ]; then
+        echo "--build-images-only cannot be combined with --launch" >&2
+        exit 2
+    fi
+    LAUNCH_MODE="no"
+fi
+
+# Defaults preserve existing commands. Environment overrides allow an isolated
+# validation build without replacing known-good local images:
+#   SM121_IMAGE=vllm-sm121-v26-test FINAL_IMAGE=vllm-qwen35-v26-test \
+#     ./install.sh --no-launch
+SM121_IMAGE="${SM121_IMAGE:-vllm-sm121}"
+FINAL_IMAGE="${FINAL_IMAGE:-vllm-qwen35-v2}"
 if [ "$WITH_PR38325" = 1 ]; then
     PR38325_DIFF="${PROJECT_DIR}/patches/05-pr38325-swapab/pr38325-swapab-fp8-sm120.diff"
     [ -f "$PR38325_DIFF" ] || { echo "FAIL: PR #38325 diff missing at $PR38325_DIFF (use --no-pr38325 to skip)" >&2; exit 1; }
@@ -218,8 +248,13 @@ fi
 have_check "project files at ${PROJECT_DIR}/{patches,docker}" "$present" \
     "Run install.sh from inside the cloned DGX_Spark_Qwen3.5-122B-A10B-AR-INT4 repo"
 
-# 9. Disk space (need ~170 GB free in $HOME)
-need_gb=170
+# 9. Disk space. Model preparation needs both source and hybrid checkpoints;
+# image-only validation needs room only for Docker build layers.
+if [ "$BUILD_IMAGES_ONLY" = 1 ]; then
+    need_gb=30
+else
+    need_gb=170
+fi
 free_gb=$(df -BG "${HOME}" 2>/dev/null | awk 'NR==2 {gsub("G","",$4); print $4}')
 free_gb=${free_gb:-0}
 if [ "$free_gb" -ge "$need_gb" ]; then
@@ -251,24 +286,42 @@ note "all prerequisites OK"
 step_end
 
 # ── venv + host-side deps ─────────────────────────────────────────────────────
-step_begin "Setting up Python venv and host-side dependencies" \
-           "python3 -m venv .venv && pip install torch numpy safetensors huggingface_hub"
+if [ "$BUILD_IMAGES_ONLY" = 1 ]; then
+    STEP_NUM=$((STEP_NUM + 1))
+    step_skip "host Python dependencies disabled by --build-images-only"
+else
+    step_begin "Setting up Python venv and host-side dependencies" \
+               "python3 -m venv .venv && pip install torch numpy safetensors huggingface_hub"
 
-cd "${PROJECT_DIR}"
-if [ ! -d .venv ]; then
-    python3 -m venv .venv
+    cd "${PROJECT_DIR}"
+    if [ ! -d .venv ]; then
+        python3 -m venv .venv
+    fi
+    # shellcheck disable=SC1091
+    source .venv/bin/activate
+    pip install -q -U pip
+    pip install -q torch numpy safetensors huggingface_hub
+    note "venv: $(python3 -c 'import sys;print(sys.prefix)')"
+    note "hf:   $(hf --version 2>/dev/null || echo 'not present')"
+    step_end
 fi
-# shellcheck disable=SC1091
-source .venv/bin/activate
-pip install -q -U pip
-pip install -q torch numpy safetensors huggingface_hub
-note "venv: $(python3 -c 'import sys;print(sys.prefix)')"
-note "hf:   $(hf --version 2>/dev/null || echo 'not present')"
-step_end
 
-# ── Step 0: hf download ───────────────────────────────────────────────────────
-step_begin "Step 0 — Downloading Intel/Qwen3.5-122B-A10B-int4-AutoRound" \
-           "first time: ~75 GB with progress bars; cached: instant"
+# Model preparation stays the default. Image-only validation deliberately skips
+# all three model steps, so Docker dependency fixes can be rebuilt and exercised
+# against a smaller checkpoint without downloading the 122B weights.
+MODEL_DIR="${HYBRID_DIR}"
+if [ "$BUILD_IMAGES_ONLY" = 1 ]; then
+    for label in \
+        "Step 0 — model download disabled by --build-images-only" \
+        "Step 1 — hybrid checkpoint disabled by --build-images-only" \
+        "Step 2 — MTP registration disabled by --build-images-only"; do
+        STEP_NUM=$((STEP_NUM + 1))
+        step_skip "$label"
+    done
+else
+    # ── Step 0: hf download ───────────────────────────────────────────────────
+    step_begin "Step 0 — Downloading Intel/Qwen3.5-122B-A10B-int4-AutoRound" \
+               "first time: ~75 GB with progress bars; cached: instant"
 
 # Two-pass approach:
 #   Pass 1 — verbose 'hf download' so the user sees progress bars on a
@@ -281,61 +334,134 @@ step_begin "Step 0 — Downloading Intel/Qwen3.5-122B-A10B-int4-AutoRound" \
 #            multiple snapshot directories coexisted in cache (e.g. the
 #            user ran 'hf download' at different times and Intel shipped
 #            a new revision in between).
-hf download Intel/Qwen3.5-122B-A10B-int4-AutoRound
-INTEL_DIR=$(hf download Intel/Qwen3.5-122B-A10B-int4-AutoRound --quiet)
-[ -d "$INTEL_DIR" ] || abort "INTEL_DIR not found after hf download: '${INTEL_DIR}' is not a directory. Check your HF cache config (HF_HOME, HF_HUB_CACHE)."
-note "INTEL_DIR=${INTEL_DIR}"
-step_end
-
-# ── Step 1: hybrid checkpoint ─────────────────────────────────────────────────
-MODEL_DIR="${HYBRID_DIR}"
-if [ -f "${HYBRID_DIR}/model.safetensors.index.json" ] \
-    && [ -f "${HYBRID_DIR}/model-00014-of-00014.safetensors" ]; then
-    STEP_NUM=$((STEP_NUM + 1))
-    step_skip "Step 1 — hybrid checkpoint already exists at ${HYBRID_DIR}"
-else
-    step_begin "Step 1 — Building hybrid INT4+FP8 checkpoint" \
-               "~20 min, output ~71 GB at ${HYBRID_DIR}"
-    python "${PROJECT_DIR}/patches/01-hybrid-int4-fp8/build-hybrid-checkpoint.py" \
-        --gptq-dir "${INTEL_DIR}" \
-        --fp8-repo Qwen/Qwen3.5-122B-A10B-FP8 \
-        --output "${HYBRID_DIR}" \
-        --force
+    hf download Intel/Qwen3.5-122B-A10B-int4-AutoRound
+    INTEL_DIR=$(hf download Intel/Qwen3.5-122B-A10B-int4-AutoRound --quiet)
+    [ -d "$INTEL_DIR" ] || abort "INTEL_DIR not found after hf download: '${INTEL_DIR}' is not a directory. Check your HF cache config (HF_HOME, HF_HUB_CACHE)."
+    note "INTEL_DIR=${INTEL_DIR}"
     step_end
-fi
 
-# ── Step 2: MTP weights ───────────────────────────────────────────────────────
-if [ -f "${MODEL_DIR}/model_extra_tensors.safetensors" ] \
-    && grep -q '"mtp\.' "${MODEL_DIR}/model.safetensors.index.json" 2>/dev/null; then
-    STEP_NUM=$((STEP_NUM + 1))
-    step_skip "Step 2 — MTP weights already present in ${MODEL_DIR}"
-else
-    step_begin "Step 2 — Adding MTP speculative decoding weights" \
-               "copies model_extra_tensors.safetensors (~5 GB) and registers 785 tensors in the index"
-    python "${PROJECT_DIR}/patches/02-mtp-speculative/add-mtp-weights.py" \
-        --source "${INTEL_DIR}" \
-        --target "${MODEL_DIR}"
-    step_end
+    # ── Step 1: hybrid checkpoint ─────────────────────────────────────────────
+    if [ -f "${HYBRID_DIR}/model.safetensors.index.json" ] \
+        && [ -f "${HYBRID_DIR}/model-00014-of-00014.safetensors" ]; then
+        STEP_NUM=$((STEP_NUM + 1))
+        step_skip "Step 1 — hybrid checkpoint already exists at ${HYBRID_DIR}"
+    else
+        step_begin "Step 1 — Building hybrid INT4+FP8 checkpoint" \
+                   "~20 min, output ~71 GB at ${HYBRID_DIR}"
+        python "${PROJECT_DIR}/patches/01-hybrid-int4-fp8/build-hybrid-checkpoint.py" \
+            --gptq-dir "${INTEL_DIR}" \
+            --fp8-repo Qwen/Qwen3.5-122B-A10B-FP8 \
+            --output "${HYBRID_DIR}" \
+            --force
+        step_end
+    fi
+
+    # ── Step 2: MTP weights ───────────────────────────────────────────────────
+    if [ -f "${MODEL_DIR}/model_extra_tensors.safetensors" ] \
+        && grep -q '"mtp\.' "${MODEL_DIR}/model.safetensors.index.json" 2>/dev/null; then
+        STEP_NUM=$((STEP_NUM + 1))
+        step_skip "Step 2 — MTP weights already present in ${MODEL_DIR}"
+    else
+        step_begin "Step 2 — Adding MTP speculative decoding weights" \
+                   "copies model_extra_tensors.safetensors (~5 GB) and registers 785 tensors in the index"
+        python "${PROJECT_DIR}/patches/02-mtp-speculative/add-mtp-weights.py" \
+            --source "${INTEL_DIR}" \
+            --target "${MODEL_DIR}"
+        step_end
+    fi
 fi
 
 # ── --no-cache: nuke existing images and BuildKit cache ──────────────────────
 if [ "$NO_CACHE" = "1" ]; then
     log "${C_YEL}--no-cache: removing existing images and pruning BuildKit cache${C_OFF}"
-    docker rmi -f vllm-qwen35-v2:latest 2>/dev/null || true
+    docker rmi -f "${FINAL_IMAGE}:latest" 2>/dev/null || true
     docker rmi -f "${SM121_IMAGE}:latest" 2>/dev/null || true
     docker builder prune -af >/dev/null 2>&1 || true
     note "all stale layers gone — Step 3 will rebuild from scratch"
 fi
 
-# ── Step 3: build ${SM121_IMAGE} ─────────────────────────────────────────────
-if docker image inspect "${SM121_IMAGE}:latest" >/dev/null 2>&1; then
-    STEP_NUM=$((STEP_NUM + 1))
-    if [ "$WITH_PR38325" = 1 ]; then
-        step_skip "Step 3 — ${SM121_IMAGE}:latest already exists (cached). NOTE: if your cached image was built BEFORE PR #38325 became default, pass --no-cache to rebuild and pick it up. Or pass --no-pr38325 to skip PR #38325 and reuse the cache as-is."
+# Verify the complete runtime link without requiring GPU access. This catches a
+# CPU-wheel replacement, missing libtorch_cuda.so, and vLLM/torch ABI mismatch.
+verify_cuda_runtime_image() {
+    local image="$1"
+    local static_check extension_check
+    static_check=$(docker run --rm --entrypoint python3 \
+        -e V26_FASTAPI="${FASTAPI_VERSION}" \
+        -e V26_STARLETTE="${STARLETTE_VERSION}" \
+        -e V26_INSTRUMENTATOR="${PROMETHEUS_INSTRUMENTATOR_VERSION}" \
+        -e V26_FLASHINFER="${FLASHINFER_VERSION}" \
+        -e V26_FLASHINFER_JIT="${FLASHINFER_JIT_VERSION}" \
+        "$image" -c \
+        'import importlib.metadata as metadata, os; from pathlib import Path; import fastapi, starlette, torch; lib = Path(torch.__file__).parent / "lib/libtorch_cuda.so"; assert "+cu" in torch.__version__, f"non-CUDA torch version: {torch.__version__}"; assert torch.version.cuda, "torch.version.cuda is empty"; assert lib.is_file(), f"missing {lib}"; expected = {"fastapi": os.environ["V26_FASTAPI"], "starlette": os.environ["V26_STARLETTE"], "prometheus-fastapi-instrumentator": os.environ["V26_INSTRUMENTATOR"], "flashinfer-python": os.environ["V26_FLASHINFER"], "flashinfer-cubin": os.environ["V26_FLASHINFER"], "flashinfer-jit-cache": os.environ["V26_FLASHINFER_JIT"]}; actual = {"fastapi": fastapi.__version__, "starlette": starlette.__version__, "prometheus-fastapi-instrumentator": metadata.version("prometheus-fastapi-instrumentator"), "flashinfer-python": metadata.version("flashinfer-python"), "flashinfer-cubin": metadata.version("flashinfer-cubin"), "flashinfer-jit-cache": metadata.version("flashinfer-jit-cache")}; assert actual == expected, f"runtime dependency mismatch: {actual} != {expected}"; print(f"torch={torch.__version__} cuda={torch.version.cuda} libtorch_cuda=ok dependencies=ok")') || return 1
+
+    if [ "$nvidia_runtime_present" = "1" ]; then
+        extension_check=$(docker run --rm --gpus all --entrypoint python3 "$image" -c \
+            'import vllm._C; print("vllm._C=ok")') || return 1
     else
-        step_skip "Step 3 — ${SM121_IMAGE}:latest already exists. --no-pr38325 set, no PR #38325 expected in this image."
+        extension_check="vllm._C=not-run(no NVIDIA container runtime)"
     fi
-else
+    echo "${static_check//$'\r'/} ${extension_check//$'\r'/}"
+}
+
+# Download the immutable, tested FlashInfer wheel set directly from its official
+# release and verify every asset. This runs inside the isolated upstream clone;
+# stale wheels from a previous failed build are removed only from that clone.
+prepare_pinned_flashinfer_wheels() {
+    local wheels_dir="${SPARK_VLLM_DIR}/wheels"
+    mkdir -p "$wheels_dir"
+
+    find "$wheels_dir" -maxdepth 1 -type f -name 'flashinfer*.whl' \
+        ! -name "flashinfer*-${FLASHINFER_VERSION}*.whl" -print -delete
+
+    download_flashinfer_wheel() {
+        local filename="$1" expected_sha="$2" path tmp
+        path="${wheels_dir}/${filename}"
+        if [ -f "$path" ] \
+            && echo "${expected_sha}  ${path}" | sha256sum -c - >/dev/null 2>&1; then
+            note "pinned FlashInfer wheel already verified: ${filename}"
+            return
+        fi
+
+        rm -f "$path"
+        tmp=$(mktemp "${path}.XXXXXX")
+        note "downloading pinned FlashInfer wheel: ${filename}"
+        if ! curl -fL --retry 3 --connect-timeout 30 --progress-bar \
+            "${FLASHINFER_RELEASE_URL}/${filename//+/%2B}" -o "$tmp"; then
+            rm -f "$tmp"
+            abort "failed to download pinned FlashInfer wheel: ${filename}"
+        fi
+        if ! echo "${expected_sha}  ${tmp}" | sha256sum -c - >/dev/null; then
+            rm -f "$tmp"
+            abort "SHA256 mismatch for pinned FlashInfer wheel: ${filename}"
+        fi
+        mv "$tmp" "$path"
+    }
+
+    download_flashinfer_wheel "$FLASHINFER_CUBIN_WHEEL" "$FLASHINFER_CUBIN_SHA256"
+    download_flashinfer_wheel "$FLASHINFER_JIT_WHEEL" "$FLASHINFER_JIT_SHA256"
+    download_flashinfer_wheel "$FLASHINFER_PYTHON_WHEEL" "$FLASHINFER_PYTHON_SHA256"
+}
+
+# ── Step 3: build ${SM121_IMAGE} ─────────────────────────────────────────────
+BUILD_SM121=1
+if docker image inspect "${SM121_IMAGE}:latest" >/dev/null 2>&1; then
+    _cached_check=""
+    if _cached_check=$(verify_cuda_runtime_image "${SM121_IMAGE}:latest" 2>&1) \
+        && [[ "$_cached_check" == "torch=${TORCH_VERSION} "* ]]; then
+        BUILD_SM121=0
+        STEP_NUM=$((STEP_NUM + 1))
+        if [ "$WITH_PR38325" = 1 ]; then
+            step_skip "Step 3 — ${SM121_IMAGE}:latest already has the v2.6 stable CUDA runtime. NOTE: PR #38325 presence cannot be inferred from an old cached tag; pass --no-cache only if that patch must be forced."
+        else
+            step_skip "Step 3 — ${SM121_IMAGE}:latest already has the v2.6 stable CUDA runtime. --no-pr38325 set."
+        fi
+    else
+        warn "${SM121_IMAGE}:latest is stale or failed the v2.6 CUDA runtime check; rebuilding it without pruning global Docker cache"
+        [ -n "$_cached_check" ] && note "cached image check: ${_cached_check//$'\r'/}"
+    fi
+fi
+
+if [ "$BUILD_SM121" = "1" ]; then
     if [ "$WITH_PR38325" = 1 ]; then
         step_begin "Step 3 — Building ${SM121_IMAGE} base image for SM121 (with PR #38325)" \
                    "first build: ~30-60 min; cached: ~3 min. PR #38325 adds swapAB FP8 SM120 GEMM (~+0.76% on shared_expert decode, baked into the base by default)."
@@ -370,16 +496,15 @@ else
         abort "sed didn't strip the PR blocks cleanly — upstream Dockerfile may have changed shape."
     fi
 
-    # Pin PyTorch nightly versions in BOTH stages of the upstream Dockerfile.
+    # Pin stable PyTorch CUDA versions in BOTH stages of the upstream Dockerfile.
     # Upstream has two identical `uv pip install torch torchvision torchaudio
     # triton --index-url ...` lines (builder stage ~L50, runner stage ~L311).
     # Without a pin, those two invocations resolve independently and can pull
-    # different nightlies on the same calendar day — which bakes an ABI
-    # mismatch into the image (see the TORCH_NIGHTLY_DATE comment up top).
-    # We pin torch/torchvision/torchaudio to a single frozen date; triton is
-    # intentionally left unpinned because it's a JIT compiler with no ABI
-    # coupling to libtorch and the nightly index uses git-hash versions.
-    sed -i "s|uv pip install torch torchvision torchaudio triton --index-url https://download.pytorch.org/whl/nightly/cu130|uv pip install torch==${TORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} triton --index-url https://download.pytorch.org/whl/nightly/cu130|g" \
+    # incompatible packages. Stable exact pins avoid nightly retention failures
+    # while keeping the builder and runtime ABI-identical. The extended timeout
+    # covers the large aarch64 wheels on slower links without changing Docker's
+    # network mode.
+    sed -i "s|uv pip install torch torchvision torchaudio triton --index-url https://download.pytorch.org/whl/nightly/cu130|UV_HTTP_TIMEOUT=${UV_HTTP_TIMEOUT_SECONDS} uv pip install torch==${TORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} triton==${TRITON_VERSION} --index-url ${TORCH_INDEX_URL}|g" \
         "${SPARK_VLLM_DIR}/Dockerfile"
 
     # Sanity: the pinned version must now appear at least twice (one per stage)
@@ -391,7 +516,10 @@ else
     if grep -qE 'uv pip install torch torchvision torchaudio triton --index-url' "${SPARK_VLLM_DIR}/Dockerfile"; then
         abort "unpinned torch install line still present after sed — refusing to build, this would produce a broken image."
     fi
-    note "pinned torch=${TORCH_VERSION} (and matching torchvision/torchaudio) in both stages"
+    if grep -q 'download.pytorch.org/whl/nightly/cu130' "${SPARK_VLLM_DIR}/Dockerfile"; then
+        abort "nightly PyTorch index remained after patching — refusing a non-reproducible build."
+    fi
+    note "pinned stable torch=${TORCH_VERSION}, torchvision=${TORCHVISION_VERSION}, torchaudio=${TORCHAUDIO_VERSION}, triton=${TRITON_VERSION} in both stages"
 
     # Suppress deprecation warning spam from CUTLASS×CUDA13: when nvcc compiles
     # vllm-flash-attn against CUTLASS, the host gcc emits hundreds of
@@ -417,7 +545,8 @@ else
             python3 - "${SPARK_VLLM_DIR}/Dockerfile" <<'PYEOF'
 import re, sys
 path = sys.argv[1]
-txt = open(path).read()
+with open(path, encoding="utf-8") as source:
+    txt = source.read()
 inject = (
     '\nCOPY local-pr38325.diff /tmp/local-pr38325.diff\n'
     'RUN echo "=== applying PR #38325 (swapAB FP8 SM120) ===" \\\n'
@@ -429,7 +558,8 @@ new_txt, n = re.subn(pat, r'\1' + inject, txt, count=1, flags=re.DOTALL)
 if n != 1:
     print("FAIL: VLLM_PRS anchor not found in Dockerfile, can't inject PR #38325", file=sys.stderr)
     sys.exit(1)
-open(path, 'w').write(new_txt)
+with open(path, "w", encoding="utf-8") as target:
+    target.write(new_txt)
 PYEOF
         fi
         grep -q 'local-pr38325.diff' "${SPARK_VLLM_DIR}/Dockerfile" \
@@ -463,10 +593,16 @@ PYEOF
         # and the ray/fastsafetensors line. Each is patched only if its exact
         # anchor is present, so a drifted upstream Dockerfile degrades gracefully
         # (whatever can be hardened, is) and the post-build check stays the backstop.
-        _n265=$(python3 - "${SPARK_VLLM_DIR}/Dockerfile" <<'PYEOF'
+        _n265=$(python3 - "${SPARK_VLLM_DIR}/Dockerfile" \
+            "${FASTAPI_VERSION}" "${STARLETTE_VERSION}" \
+            "${PROMETHEUS_INSTRUMENTATOR_VERSION}" <<'PYEOF'
 import sys
 path = sys.argv[1]
-txt = open(path).read()
+fastapi_version = sys.argv[2]
+starlette_version = sys.argv[3]
+instrumentator_version = sys.argv[4]
+with open(path, encoding="utf-8") as source:
+    txt = source.read()
 n = 0
 
 # Site A — wheel install (preserves the PRE_TRANSFORMERS / transformers>=5 branch).
@@ -481,6 +617,9 @@ OLD_WHEEL = (
 NEW_WHEEL = (
     '    PINNED_TORCH=$(python3 -c "import torch; print(torch.__version__)") && \\\n'
     '    echo "torch==${PINNED_TORCH}" > /tmp/wheel-override.txt && \\\n'
+    f'    echo "fastapi[standard]=={fastapi_version}" >> /tmp/wheel-override.txt && \\\n'
+    f'    echo "starlette=={starlette_version}" >> /tmp/wheel-override.txt && \\\n'
+    f'    echo "prometheus-fastapi-instrumentator=={instrumentator_version}" >> /tmp/wheel-override.txt && \\\n'
     '    if [ "$PRE_TRANSFORMERS" = "1" ]; then \\\n'
     '        echo "transformers>=5.0.0" >> /tmp/wheel-override.txt; \\\n'
     '    fi && \\\n'
@@ -494,12 +633,16 @@ OLD_RAY = '    uv pip install ray[default] fastsafetensors'
 NEW_RAY = (
     '    PINNED_TORCH=$(python3 -c "import torch; print(torch.__version__)") && \\\n'
     '    echo "torch==${PINNED_TORCH}" > /tmp/ray-override.txt && \\\n'
+    f'    echo "fastapi[standard]=={fastapi_version}" >> /tmp/ray-override.txt && \\\n'
+    f'    echo "starlette=={starlette_version}" >> /tmp/ray-override.txt && \\\n'
+    f'    echo "prometheus-fastapi-instrumentator=={instrumentator_version}" >> /tmp/ray-override.txt && \\\n'
     '    uv pip install ray[default] fastsafetensors --override /tmp/ray-override.txt'
 )
 if OLD_RAY in txt:
     txt = txt.replace(OLD_RAY, NEW_RAY, 1); n += 1
 
-open(path, 'w').write(txt)
+with open(path, "w", encoding="utf-8") as target:
+    target.write(txt)
 print(n)
 PYEOF
 )
@@ -510,7 +653,49 @@ PYEOF
         if grep -qF 'uv pip install /workspace/wheels/*.whl;' "${SPARK_VLLM_DIR}/Dockerfile"; then
             abort "issue #265: an unprotected wheel install remained after patching — refusing to build."
         fi
+        api_pin_count=$(grep -Fc "fastapi[standard]==${FASTAPI_VERSION}" "${SPARK_VLLM_DIR}/Dockerfile" || true)
+        if [ "${api_pin_count}" -lt 2 ]; then
+            abort "API dependency guard did not reach both runner install sites (found ${api_pin_count}, expected 2)."
+        fi
+        note "pinned compatible API stack: FastAPI ${FASTAPI_VERSION}, Starlette ${STARLETTE_VERSION}, prometheus-fastapi-instrumentator ${PROMETHEUS_INSTRUMENTATOR_VERSION}"
     fi
+
+    # The upstream prebuilt FlashInfer release tag is a rolling alias. It moved
+    # to 0.6.18, whose nvidia-cudnn-frontend>=1.25 requirement conflicts with
+    # vLLM 0.19.0's <1.19 constraint. Preload the verified official 0.6.11
+    # assets and make build-and-copy.sh prefer that exact complete set.
+    prepare_pinned_flashinfer_wheels
+    _fi_guard=$(python3 - "${SPARK_VLLM_DIR}/build-and-copy.sh" \
+        "$FLASHINFER_CUBIN_WHEEL" "$FLASHINFER_JIT_WHEEL" \
+        "$FLASHINFER_PYTHON_WHEEL" <<'PYEOF'
+import sys
+
+path, cubin, jit, python_wheel = sys.argv[1:]
+with open(path, encoding="utf-8") as source:
+    text = source.read()
+
+anchor = '        elif try_download_wheels "$FLASHINFER_RELEASE_TAG" "flashinfer"; then\n'
+guard = (
+    f'        elif [ -f "./wheels/{cubin}" ] \\\n'
+    f'            && [ -f "./wheels/{jit}" ] \\\n'
+    f'            && [ -f "./wheels/{python_wheel}" ]; then\n'
+    '            echo "Pinned FlashInfer wheels ready."\n'
+    + anchor
+)
+if anchor not in text:
+    print("already" if "Pinned FlashInfer wheels ready." in text else "missing")
+    raise SystemExit(0)
+
+text = text.replace(anchor, guard, 1)
+with open(path, "w", encoding="utf-8") as target:
+    target.write(text)
+print("patched")
+PYEOF
+)
+    case "$_fi_guard" in
+        patched|already) note "pinned FlashInfer ${FLASHINFER_VERSION} wheel guard: ${_fi_guard}" ;;
+        *) abort "could not guard build-and-copy.sh against the rolling FlashInfer release" ;;
+    esac
 
     # Build (must use build-and-copy.sh, not bare 'docker build', because the
     # upstream Dockerfile COPYs build-metadata.yaml which the script generates
@@ -526,32 +711,48 @@ PYEOF
     docker image inspect "${SM121_IMAGE}:latest" >/dev/null 2>&1 \
         || abort "${SM121_IMAGE}:latest is not in 'docker images' after build-and-copy.sh — something failed silently."
 
-    # Verify the built image ships a CUDA torch ('+cu'); the issue-#265 failure is
-    # the '+cpu' wheel. torch.cuda.is_available() is not asserted (it needs --gpus
-    # and a live driver, absent in a headless build) but the version suffix is
-    # reliable. A non-CUDA result means a downgrade path the preventive --override
-    # did not cover — refuse to leave a broken image as :latest rather than fail
-    # later at runtime with 'libtorch_cuda.so: cannot open shared object file'.
-    torch_flavour() {
-        docker run --rm "${SM121_IMAGE}:latest" python3 -c \
-            'import torch; print(torch.__version__)' 2>/dev/null | tr -d '\r'
-    }
-    note "issue #265: verifying torch flavour in ${SM121_IMAGE}:latest ..."
-    _tv=$(torch_flavour) || true
-    case "$_tv" in
-        *+cu*) ok "issue #265: ${SM121_IMAGE}:latest ships CUDA torch ('${_tv}') — guard satisfied" ;;
-        '')    abort "issue #265: could not read torch from ${SM121_IMAGE}:latest — cannot confirm a CUDA build. Investigate before use." ;;
-        *)     abort "issue #265: ${SM121_IMAGE}:latest shipped a non-CUDA torch ('${_tv}') despite the preventive --override — a downgrade path the guard does not cover. See README troubleshooting; refusing to leave a broken image as :latest." ;;
-    esac
+    # Verify the complete runtime link, not just the '+cu' version suffix. This
+    # catches CPU-wheel replacement, a missing libtorch_cuda.so, and a vLLM
+    # extension built against a different torch ABI before the image is used.
+    note "verifying CUDA torch, libtorch_cuda.so, and vllm._C in ${SM121_IMAGE}:latest ..."
+    if ! _cuda_check=$(verify_cuda_runtime_image "${SM121_IMAGE}:latest" 2>&1); then
+        abort "CUDA runtime verification failed in ${SM121_IMAGE}:latest:\n${_cuda_check}"
+    fi
+    ok "CUDA runtime guard satisfied: ${_cuda_check//$'\r'/}"
     step_end
 fi
 
-# ── Step 4: build vllm-qwen35-v2 ──────────────────────────────────────────────
-if docker image inspect vllm-qwen35-v2:latest >/dev/null 2>&1; then
-    STEP_NUM=$((STEP_NUM + 1))
-    step_skip "Step 4 — vllm-qwen35-v2:latest already exists (delete with 'docker rmi vllm-qwen35-v2' to rebuild, or pass --no-cache)"
-else
-    step_begin "Step 4 — Building vllm-qwen35-v2 (final image)" \
+# Verify the v2.6 runtime additions as well as the inherited CUDA link.
+verify_final_image() {
+    local image="$1"
+    verify_cuda_runtime_image "$image" >/dev/null
+    docker run --rm --entrypoint python3 \
+        -e V26_FASTAPI="${FASTAPI_VERSION}" \
+        -e V26_STARLETTE="${STARLETTE_VERSION}" \
+        -e V26_INSTRUMENTATOR="${PROMETHEUS_INSTRUMENTATOR_VERSION}" \
+        -e V26_FLASHINFER="${FLASHINFER_VERSION}" \
+        -e V26_FLASHINFER_JIT="${FLASHINFER_JIT_VERSION}" \
+        "$image" -c \
+        'import importlib.metadata as metadata, os; from pathlib import Path; import fastapi, starlette; expected = {"fastapi": os.environ["V26_FASTAPI"], "starlette": os.environ["V26_STARLETTE"], "prometheus-fastapi-instrumentator": os.environ["V26_INSTRUMENTATOR"]}; actual = {"fastapi": fastapi.__version__, "starlette": starlette.__version__, "prometheus-fastapi-instrumentator": metadata.version("prometheus-fastapi-instrumentator")}; assert actual == expected, f"API dependency mismatch: {actual} != {expected}"; fi_expected = {"flashinfer-python": os.environ["V26_FLASHINFER"], "flashinfer-cubin": os.environ["V26_FLASHINFER"], "flashinfer-jit-cache": os.environ["V26_FLASHINFER_JIT"]}; fi_actual = {name: metadata.version(name) for name in fi_expected}; assert fi_actual == fi_expected, f"FlashInfer dependency mismatch: {fi_actual} != {fi_expected}"; root = Path("/usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/fla/ops"); warning = "Input tensor shape suggests potential format mismatch"; offenders = [str(path) for path in root.glob("*.py") if warning in path.read_text(encoding="utf-8")]; assert not offenders, f"false FLA warning remained in {offenders}"; print(f"API stack={actual}; FlashInfer={fi_actual}; FLA warning backport=ok")'
+}
+
+# ── Step 4: build final v2 image ───────────────────────────────────────────────
+BUILD_FINAL=1
+if docker image inspect "${FINAL_IMAGE}:latest" >/dev/null 2>&1; then
+    _final_version=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "${FINAL_IMAGE}:latest" 2>/dev/null || true)
+    if [ "$_final_version" = "$RELEASE_VERSION" ] \
+        && _final_check=$(verify_final_image "${FINAL_IMAGE}:latest" 2>&1); then
+        BUILD_FINAL=0
+        STEP_NUM=$((STEP_NUM + 1))
+        step_skip "Step 4 — ${FINAL_IMAGE}:latest is already a verified v${RELEASE_VERSION} image"
+    else
+        warn "${FINAL_IMAGE}:latest is not a verified v${RELEASE_VERSION} image; rebuilding the thin final layer"
+        [ -n "${_final_check:-}" ] && note "cached final image check: ${_final_check//$'\r'/}"
+    fi
+fi
+
+if [ "$BUILD_FINAL" = "1" ]; then
+    step_begin "Step 4 — Building ${FINAL_IMAGE} (final image)" \
                "thin layer on top of ${SM121_IMAGE}:latest: copies hybrid INC patch and bakes INT8 LM Head v2 patch (with autotune). ~1 sec."
     cd "${PROJECT_DIR}"
     # VLLM_BASE always vllm-sm121:latest in normal install.sh flow. Kept as
@@ -559,36 +760,49 @@ else
     # alternative base images (e.g., comparison runs against archived tags).
     docker build \
         --build-arg "VLLM_BASE=${SM121_IMAGE}:latest" \
-        -t vllm-qwen35-v2 \
+        -t "${FINAL_IMAGE}" \
         -f docker/Dockerfile.v2 .
-    docker image inspect vllm-qwen35-v2:latest >/dev/null 2>&1 \
-        || abort "vllm-qwen35-v2:latest is not in 'docker images' after build."
+    docker image inspect "${FINAL_IMAGE}:latest" >/dev/null 2>&1 \
+        || abort "${FINAL_IMAGE}:latest is not in 'docker images' after build."
     step_end
 fi
+
+note "verifying v${RELEASE_VERSION} final image runtime ..."
+if ! _final_check=$(verify_final_image "${FINAL_IMAGE}:latest" 2>&1); then
+    abort "v${RELEASE_VERSION} final image verification failed:\n${_final_check}"
+fi
+ok "v${RELEASE_VERSION} final image verified: ${_final_check//$'\r'/}"
 
 # ── Done ──────────────────────────────────────────────────────────────────────
 TOTAL=$(( $(date +%s) - START_TS ))
 echo
 echo "${C_GRN}════════════════════════════════════════════════════════════════════${C_OFF}"
-ok "All build steps complete in $(fmt_time $TOTAL)"
+ok "v${RELEASE_VERSION} build steps complete in $(fmt_time $TOTAL)"
 echo "${C_GRN}════════════════════════════════════════════════════════════════════${C_OFF}"
 echo
 log "Images:"
 docker images "${SM121_IMAGE}" --format '   {{.Repository}}:{{.Tag}}   {{.Size}}' | grep -v '^$' || true
-docker images vllm-qwen35-v2  --format '   {{.Repository}}:{{.Tag}}   {{.Size}}' | grep -v '^$' || true
+docker images "${FINAL_IMAGE}" --format '   {{.Repository}}:{{.Tag}}   {{.Size}}' | grep -v '^$' || true
 echo
-log "Model:"
-echo "   ${MODEL_DIR}"
-echo
+if [ "$BUILD_IMAGES_ONLY" = 0 ]; then
+    log "Model:"
+    echo "   ${MODEL_DIR}"
+    echo
+fi
 
 # ── Step 5: launch (interactive prompt or via --launch / --no-launch) ────────
+if [ "$BUILD_IMAGES_ONLY" = 1 ]; then
+    ok "image-only build requested; model launch skipped"
+    exit 0
+fi
+
 MODEL_BASENAME=$(basename "${MODEL_DIR}")
 MODELS_PARENT=$(dirname "${MODEL_DIR}")
 
 LAUNCH_CMD="docker run -d --name vllm-qwen35 \\
     --gpus all --net=host --ipc=host \\
     -v ${MODELS_PARENT}:/models \\
-    vllm-qwen35-v2 \\
+    ${FINAL_IMAGE} \\
     serve /models/${MODEL_BASENAME} \\
     --served-model-name qwen \\
     --port 8000 \\
