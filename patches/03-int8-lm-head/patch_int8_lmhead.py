@@ -12,7 +12,35 @@ v2 fix: Single 2D kernel launch (row_blocks × batch). Reads weights ONCE.
 
 import os, sys
 
-TARGET = "/usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/logits_processor.py"
+
+def _find_target():
+    """Locate logits_processor.py in whichever vLLM is importable.
+
+    The in-image path is still tried first so nothing changes for the Docker
+    build. Asking the installed vLLM where it lives additionally covers
+    virtualenvs and Python versions other than 3.12.
+    """
+    fixed = "/usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/logits_processor.py"
+    if os.path.exists(fixed):
+        return fixed
+    try:
+        import vllm
+    except ImportError:
+        return fixed
+    found = os.path.join(os.path.dirname(vllm.__file__),
+                         "model_executor", "layers", "logits_processor.py")
+    return found if os.path.exists(found) else fixed
+
+
+TARGET = _find_target()
+
+# _get_logits calls the head differently depending on the vLLM release. 0.19
+# calls the quant method directly; 0.27 routes through _apply_head, which also
+# honours head_dtype, so the fallback has to keep going through it.
+FALLBACK_BY_VERSION = {
+    "0.19": "logits = lm_head.quant_method.apply(lm_head, hidden_states, bias=embedding_bias)",
+    "0.27": "logits = self._apply_head(lm_head, hidden_states, embedding_bias)",
+}
 
 
 def apply():
@@ -37,6 +65,15 @@ def apply():
     ) -> torch.Tensor | None:
         # Get the logits for the next tokens.
         logits = lm_head.quant_method.apply(lm_head, hidden_states, bias=embedding_bias)'''
+
+    old_027 = '''    def _get_logits(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        embedding_bias: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        # Get the logits for the next tokens.
+        logits = self._apply_head(lm_head, hidden_states, embedding_bias)'''
 
     # Also handle v1 patch (replace the entire v1 block)
     old_v1_start = '''    def _get_logits(
@@ -156,7 +193,20 @@ def apply():
                 logits = logits + embedding_bias
             return logits
 
-        logits = lm_head.quant_method.apply(lm_head, hidden_states, bias=embedding_bias)'''
+        __FALLBACK__'''
+
+    # Which release is this? The v1 anchor is 0.19-only, so the fallback for a
+    # v1 replacement is always the 0.19 one.
+    if old_027 in content:
+        version = "0.27"
+    elif old in content or old_v1_start in content:
+        version = "0.19"
+    else:
+        print("FAIL: _get_logits not recognised — neither the 0.19 nor the 0.27 form")
+        print("      Patches are version specific; re-check against your vLLM.")
+        sys.exit(1)
+    new = new.replace("__FALLBACK__", FALLBACK_BY_VERSION[version])
+    print(f"NOTE: patching the vLLM {version}.x form of _get_logits")
 
     # Try replacing v1 first
     if old_v1_start in content:
@@ -176,8 +226,9 @@ def apply():
             return
 
     # Try clean apply (no v1)
-    if old in content:
-        content = content.replace(old, new)
+    anchor = old_027 if version == "0.27" else old
+    if anchor in content:
+        content = content.replace(anchor, new)
         with open(TARGET, "w") as f:
             f.write(content)
         print("OK: INT8 LM Head v2 patch applied (clean)")

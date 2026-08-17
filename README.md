@@ -587,6 +587,85 @@ The diff lives in `patches/05-pr38325-swapab/pr38325-swapab-fp8-sm120.diff`, rew
 
 ---
 
+## On newer vLLM (0.27.x)
+
+`patch_int8_lmhead.py` now recognises the 0.27 form of
+`LogitsProcessor._get_logits` as well as the 0.19 one, and locates
+`logits_processor.py` through the importable vLLM instead of only the in-image
+path, so it also applies to a virtualenv install. Everything below is what the
+optimizations are worth there. It does not replace the headline numbers: those
+are the full v2 stack, and this is stock upstream vLLM with the plain Intel
+AutoRound checkpoint.
+
+**Setup.** DGX Spark (GB10, SM121), vLLM 0.27.1 from PyPI, no custom image,
+`Intel/Qwen3.5-122B-A10B-int4-AutoRound` without the hybrid conversion,
+`--kv-cache-dtype fp8`, `--max-model-len 262144`, `--max-num-seqs 2`. Throughput
+figures are `vllm bench serve` output throughput over 4 requests of 1024 in /
+512 out at concurrency 1, so they include TTFT and are not comparable to
+`bench_qwen35.sh` decode rates. TPOT is quoted where the comparison matters.
+
+**The bf16 baseline moved.** Optimization 4 rests on the LM head GEMV reaching
+only ~24% of memory bandwidth. On 0.27.1 it no longer does. Measuring
+`F.linear` against the real head shape, 248320 x 3072 bf16, 1.53 GB, on 273
+GB/s:
+
+| batch | bf16 | of peak | INT8 kernel | of peak | speedup |
+|---|---|---|---|---|---|
+| 1 | 8.80 ms | 64% | 3.17 ms | 88% | 2.77x |
+| 2 | 6.46 ms | 86% | 3.19 ms | 88% | 2.03x |
+| 4 | 6.47 ms | 86% | 3.28 ms | 85% | 1.97x |
+
+The kernel still does what it claims, at 85-88% of bandwidth. What changed is
+the thing it is compared against: upstream recovered most of the gap on its
+own, and only batch 1 still picks a noticeably worse path.
+
+**End to end it is worth less than the kernel suggests.** Same server, INT8 LM
+head on and off:
+
+| scenario | off | on | delta |
+|---|---|---|---|
+| 1024 in / 512 out, c1 | 28.54 tok/s | 30.48 tok/s | +6.8% |
+| 1024 in / 512 out, c4 | 48.03 tok/s | 48.55 tok/s | +1.1% |
+| 16K in / 1024 out, c1 | 24.37 tok/s | 25.55 tok/s | +4.8% |
+
+TPOT at c1 goes 32.41 -> 30.80 ms. That is 1.6 ms saved where the isolated
+kernel predicts 5.6 ms. The gap is not explained here. A plausible candidate is
+CUDA graph batch padding: capture sizes are 1, 2, 4, 8, and if the head runs at
+the padded shape then the bf16 path was already at 86% and the honest
+comparison is 6.46 -> 3.19 ms rather than 8.80 -> 3.17 ms. Anyone rebuilding
+this on 0.27.x should measure rather than assume the +33%.
+
+**Other optimizations, same setup.**
+
+| | this project on 0.19 | measured on 0.27.1 |
+|---|---|---|
+| FlashInfer backend | +16% | +8.5% (26.3 -> 28.5 tok/s) |
+| MTP-2 | +25% | +2.4% (28.5 -> 29.2 tok/s) |
+
+MTP acceptance is not the problem: 8532 accepted tokens over 5798 draft steps
+is 1.47 of 2, or 73.6%, close to the ~80% reported here. The overhead is. The
+MTP head ships BF16 at 4.8 GB against an INT4 target model, so one draft step
+reads enough weight to cost a large fraction of a real decode step at 273 GB/s.
+On the hybrid + INT8 LM head stack the ratio between draft and target cost is a
+different one, which is consistent with +25% being real there. MTP also cost
+KV capacity at 256K, 10.58 concurrent sequences down to 7.77.
+
+**Prefix caching is not broken on 0.27.1.** vLLM does not disable it for this
+architecture; it selects Mamba cache mode `align` and logs that the mode is
+experimental. A cold prefill and a full cache hit of the same 15.5K token
+prompt returned byte-identical greedy output, and so did a partial prefix hit.
+See the note under "What Didn't Work".
+
+**Quality of the INT8 head, and what was not checked.** Against the bf16
+reference at the shapes above, argmax matched in every case. The top-5 set
+reordered in 2 of 4 cases at batch 4, at a relative logit error around 9e-3.
+Greedy decoding is unaffected by a reorder below the argmax; sampling sees a
+small perturbation. Full continuations were not diffed between the two heads,
+so this says nothing about how a divergence would compound over a long
+generation.
+
+---
+
 ## Optional: TurboQuant KV Cache Compression
 
 [TurboQuant](https://research.google/blog/turboquant-redefining-ai-efficiency-with-extreme-compression/) (Google, ICLR 2026) compresses the KV cache from bf16 to ~3.5 bits per element, giving **4x more KV cache capacity** (1.4M tokens vs 355K) at the cost of **-22% generation speed** (39 vs 51 tok/s).
@@ -831,7 +910,7 @@ We tested 20+ optimization approaches across speculative decoding, quantization,
 
 **CPU/JIT Overhead Reduction** — *Noise (+0.4%).* torch.profiler showed 183% CPU utilization (2 of 20 cores), GIL-bound. Pinning to big ARM cores gave +0.4% — within noise. The OS already schedules correctly on Grace CPU.
 
-**Prefix Caching** — *Broken on Qwen3.5.* DeltaNet layers maintain recurrent state that conflicts with KV prefix caching. Enabling `--enable-prefix-caching` produces incorrect outputs. vLLM correctly disables it automatically for hybrid attention architectures. Experimental 'align' mode gave -2% (slightly slower).
+**Prefix Caching** — *Broken on Qwen3.5.* DeltaNet layers maintain recurrent state that conflicts with KV prefix caching. Enabling `--enable-prefix-caching` produces incorrect outputs. vLLM correctly disables it automatically for hybrid attention architectures. Experimental 'align' mode gave -2% (slightly slower). On vLLM 0.27.1 this no longer holds: `align` is selected automatically for this architecture instead of prefix caching being disabled, and cold prefill against full cache hit returned byte-identical greedy output on a 15.5K token prompt. See "On newer vLLM (0.27.x)".
 
 **vLLM PR Cherry-picks** — *0% improvement.* PR #38990 (shared expert overlap): not applicable to v0.19.1, the bug was introduced in a later refactor. PR #37700 (FLA/TMA SM12x fix): applied cleanly, 0% speedup — DeltaNet layers aren't the decode bottleneck.
 
