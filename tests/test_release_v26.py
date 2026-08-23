@@ -66,8 +66,10 @@ class FlaWarningPatchTests(unittest.TestCase):
 class ReleaseContractTests(unittest.TestCase):
     def test_stable_cuda_package_set_is_pinned(self):
         installer = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+        # The release version moved to the current release's own contract
+        # test; what this one guards is the dependency set v2.6 pinned, which
+        # later releases inherit unchanged.
         expected = (
-            'RELEASE_VERSION="2.6"',
             'TORCH_VERSION="2.12.0+cu130"',
             'TORCHVISION_VERSION="0.27.0+cu130"',
             'TORCHAUDIO_VERSION="2.11.0+cu130"',

@@ -27,9 +27,40 @@ Optimizations for Qwen3.5-122B-A10B inference on a single NVIDIA DGX Spark from 
 | **v2** (+ INT8 LM Head v2) | **51** | **+80%** | **`Dockerfile.v2`** |
 | **v2.4** (+ `@triton.autotune` on LM Head + vLLM PR #38325 swapAB FP8 SM120, both default-on since 2026-05-09) | **52** (54.9 LongCode peak) | **+82%** | `./install.sh` (default) |
 | **v2.6** (stable CUDA 13.0 dependency set + reliability fixes) | **52** (unchanged) | **+82%** | `./install.sh` (default) |
+| **v2.7** (INT8 LM Head patch applies to vLLM 0.27.x as well) | **52** (unchanged) | **+82%** | `./install.sh` (default) |
 | v2-tq (+ TurboQuant KV Cache) | 39 | +38% | `Dockerfile.v2-tq` |
 
 The same optimizations also work with Qwen3.5-35B-A3B (same architecture, smaller): **112 tok/s**.
+
+### v2.7 release
+
+v2.7 makes the INT8 LM Head patch apply to vLLM 0.27.x and records what the
+optimizations are worth there. The 0.19 build path is unchanged: the patch
+produces a byte-identical `logits_processor.py` on 0.19.1, and the in-image
+`dist-packages` path is still the first one tried.
+
+- `patch_int8_lmhead.py` recognises the 0.27 form of `_get_logits`, which
+  routes through `_apply_head`, alongside the 0.19 form that calls the quant
+  method directly. An unrecognised form aborts without editing the file.
+- The target file is located through the importable vLLM when the in-image
+  path is absent, so a virtualenv install is covered as well.
+- The INT8 path emits float16, so it declines the conversion when a
+  `head_dtype` other than the model dtype is requested and leaves those runs
+  to `_apply_head`.
+- A file still carrying the v1 patch is recognised by release rather than
+  assumed to be 0.19.
+
+What the optimizations measure on stock 0.27.1 with the plain Intel AutoRound
+checkpoint is documented in [On newer vLLM (0.27.x)](#on-newer-vllm-027x).
+Those figures do not replace the headline numbers, which are the full v2 stack
+on 0.19.1.
+
+vLLM 0.27 support and the 0.27.1 measurements were contributed by
+[moep90](https://github.com/Moep90).
+
+Upgrading from v2.6 rebuilds only the ~1 second final layer, since the patch is
+baked into the image at build time. No inference kernels or model arithmetic
+changed in this release.
 
 ### v2.6 maintenance release
 
@@ -274,7 +305,7 @@ This takes 30-60 minutes (compiles PyTorch + FlashInfer + Triton for SM121).
 > compatible FastAPI stack during later wheel and Ray installation steps.
 > `install.sh` applies those resolver overrides and verifies the resulting
 > runtime automatically; use it instead of the abbreviated manual sequence for
-> a release-equivalent v2.6 image.
+> a release-equivalent image.
 
 ### Step 4: Build v2 image
 
@@ -431,9 +462,9 @@ For Qwen3.5-122B (this project), use `--tool-call-parser qwen3_xml`. The example
 | OOM at startup | Lower `--gpu-memory-utilization` to 0.85 |
 | `content: null` with a populated `reasoning` field | The model is still thinking or exhausted `max_tokens` before its final answer. Increase the token limit, or send `"chat_template_kwargs":{"enable_thinking":false}` for a non-thinking response. |
 | Raw reasoning or a trailing `</think>` appears in `content` | Thinking is enabled but `--reasoning-parser qwen3` was omitted. Add the parser, or disable thinking per request with `chat_template_kwargs.enable_thinking=false`. |
-| `Input tensor shape suggests potential format mismatch` | Rebuild the final image with v2.6. Earlier images contain a false-positive FLA warning for valid short prompts; tensor computation is unaffected. |
-| `ImportError: libtorch_cuda.so` | Rebuild with v2.6 stable CUDA wheels. The installer pins CUDA Torch through later dependency resolution and verifies `libtorch_cuda.so` plus `vllm._C` before accepting the image. |
-| Resolver reports `flashinfer-python` and `vllm` are incompatible | A rolling upstream FlashInfer asset moved beyond vLLM 0.19's cuDNN frontend range. Use the v2.6 installer; it downloads the checksummed official FlashInfer 0.6.11 wheel set. |
+| `Input tensor shape suggests potential format mismatch` | Rebuild the final image with v2.6 or later. Earlier images contain a false-positive FLA warning for valid short prompts; tensor computation is unaffected. |
+| `ImportError: libtorch_cuda.so` | Rebuild with the v2.6 or later stable CUDA wheels. The installer pins CUDA Torch through later dependency resolution and verifies `libtorch_cuda.so` plus `vllm._C` before accepting the image. |
+| Resolver reports `flashinfer-python` and `vllm` are incompatible | A rolling upstream FlashInfer asset moved beyond vLLM 0.19's cuDNN frontend range. Use the v2.6 or later installer; it downloads the checksummed official FlashInfer 0.6.11 wheel set. |
 | Only ~38 tok/s | Check `--speculative-config` has `num_speculative_tokens:2` |
 | Stale Triton cache after rebuild | `docker exec <name> rm -rf /root/.cache/triton` and restart |
 | MTP doesn't work with PyTorch backend | MTP requires FlashInfer backend (`--attention-backend FLASHINFER`). PyTorch backend is not supported. Also check vLLM version — MTP had bugs in pre-0.19 versions ([#36843](https://github.com/vllm-project/vllm/issues/36843), [#36917](https://github.com/vllm-project/vllm/issues/36917)). |
@@ -470,7 +501,7 @@ These exact versions were used for all benchmarks. Mismatched versions may cause
 | **Python** | 3.12.3 |
 | **OS** | Ubuntu 24.04.4 LTS (aarch64) |
 | **Build flags** | `TORCH_CUDA_ARCH_LIST=12.1a` `FLASHINFER_CUDA_ARCH_LIST=12.1a` |
-| **Release** | v2.6 maintenance dependency and reliability update; v2.4 performance stack unchanged |
+| **Release** | v2.7 INT8 LM Head patch applies to vLLM 0.19.1 and 0.27.x; v2.6 dependency and reliability set and the v2.4 performance stack unchanged |
 | **Anchors back-out** | `--no-pr38325` rebuilds without PR #38325 (loses +0.76%, keeps autotune); ad-hoc reverts of `bd16c23` are possible but not exposed as a flag (autotune is byte-identical arithmetic, no quality risk) |
 
 > **Why the complete package set is pinned:** the base image resolves PyTorch,
@@ -977,6 +1008,7 @@ We tested 20+ optimization approaches across speculative decoding, quantization,
 │       └── patch_fla_shape_warning.py        # Remove false short-prompt layout warnings
 ├── tests/
 │   ├── test_release_v26.py                   # Maintenance release regressions
+│   ├── test_release_v27.py                   # Release version contract (installer / image labels)
 │   └── test_int8_lmhead_versions.py          # INT8 LM Head patch vs vLLM 0.19 / 0.27 forms
 ├── docker/
 │   ├── Dockerfile.v2                        # Main: vLLM + hybrid + INT8 LM Head (baked in)

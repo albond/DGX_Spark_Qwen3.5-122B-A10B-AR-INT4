@@ -25,7 +25,7 @@
 # WARNING: Do NOT use other vLLM versions without re-testing patches.
 FROM vllm-sm121:latest
 
-LABEL org.opencontainers.image.version="2.6"
+LABEL org.opencontainers.image.version="2.7"
 
 # Patch 1: Hybrid INT4+FP8 dispatch
 COPY patches/01-hybrid-int4-fp8/inc.py \

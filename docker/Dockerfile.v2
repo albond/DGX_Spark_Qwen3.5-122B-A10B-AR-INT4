@@ -34,7 +34,7 @@
 ARG VLLM_BASE=vllm-sm121:latest
 FROM ${VLLM_BASE}
 
-LABEL org.opencontainers.image.version="2.6"
+LABEL org.opencontainers.image.version="2.7"
 
 # Patch 1: Hybrid INT4+FP8 dispatch for shared expert dense layers
 COPY patches/01-hybrid-int4-fp8/inc.py \

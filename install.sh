@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# install.sh — automated build pipeline for DGX_Spark Qwen3.5-122B v2.6 (Steps 0-4).
+# install.sh — automated build pipeline for DGX_Spark Qwen3.5-122B v2.7 (Steps 0-4).
 #
 # Walks through the Quick Start of README.md from a fresh clone:
 #   0. Download Intel/Qwen3.5-122B-A10B-int4-AutoRound (~75 GB if not cached)
@@ -51,7 +51,7 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SPARK_VLLM_DIR="${PROJECT_DIR}/spark-vllm-docker"
 HYBRID_DIR="${HOME}/models/qwen35-122b-hybrid-int4fp8"
 SPARK_VLLM_PIN="49d6d9fefd7cd05e63af8b28e4b514e9d30d249f"
-RELEASE_VERSION="2.6"
+RELEASE_VERSION="2.7"
 
 # Frozen stable CUDA 13.0 packages. These exact aarch64 wheels remain available
 # on the stable PyTorch index, unlike date-stamped nightly wheels that are
