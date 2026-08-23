@@ -35,9 +35,10 @@ The same optimizations also work with Qwen3.5-35B-A3B (same architecture, smalle
 ### v2.7 release
 
 v2.7 makes the INT8 LM Head patch apply to vLLM 0.27.x and records what the
-optimizations are worth there. The 0.19 build path is unchanged: the patch
-produces a byte-identical `logits_processor.py` on 0.19.1, and the in-image
-`dist-packages` path is still the first one tried.
+optimizations are worth there. The 0.19 build path behaves as before: the
+in-image `dist-packages` path is still the one tried first, and the only change
+to the file the patch writes on 0.19.1 is the `head_dtype` guard below, which
+is inert on a release that has no `head_dtype` to begin with.
 
 - `patch_int8_lmhead.py` recognises the 0.27 form of `_get_logits`, which
   routes through `_apply_head`, alongside the 0.19 form that calls the quant
