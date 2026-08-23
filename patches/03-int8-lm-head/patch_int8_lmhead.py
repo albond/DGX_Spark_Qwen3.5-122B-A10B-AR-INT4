@@ -25,7 +25,9 @@ def _find_target():
         return fixed
     try:
         import vllm
-    except ImportError:
+    except Exception:
+        # A broken or CPU-only install raises more than ImportError; fall back
+        # to the fixed path so apply() reports it instead of a traceback.
         return fixed
     found = os.path.join(os.path.dirname(vllm.__file__),
                          "model_executor", "layers", "logits_processor.py")
@@ -94,7 +96,13 @@ def apply():
         if not hasattr(self, '_int8v2_initialized'):
             self._int8v2_initialized = True
             w = lm_head.weight.data
-            if w.dtype in (torch.bfloat16, torch.float16) and w.shape[0] > 100000:
+            # vLLM 0.27 can run the head in a dtype other than the model's
+            # (--hf-overrides '{"head_dtype": "float32"}'). This path emits
+            # float16, so leave the head unquantized when that is requested and
+            # let _apply_head serve it.
+            head_dtype = getattr(self, 'head_dtype', None)
+            if (w.dtype in (torch.bfloat16, torch.float16) and w.shape[0] > 100000
+                    and head_dtype in (None, hidden_states.dtype)):
                 scales = w.float().abs().amax(dim=1) / 127.0
                 scales = scales.clamp(min=1e-12)
                 w_int8 = (w.float() / scales.unsqueeze(1)).round().clamp(-127, 127).to(torch.int8)
@@ -195,9 +203,11 @@ def apply():
 
         __FALLBACK__'''
 
-    # Which release is this? The v1 anchor is 0.19-only, so the fallback for a
-    # v1 replacement is always the 0.19 one.
-    if old_027 in content:
+    # Which release is this? _apply_head arrived in 0.27, and wherever it
+    # exists the patched method has to fall back through it. Test for the
+    # method itself, not just the call site: a file still carrying the v1
+    # patch no longer shows the 0.27 call but is still a 0.27 file.
+    if old_027 in content or "def _apply_head(" in content:
         version = "0.27"
     elif old in content or old_v1_start in content:
         version = "0.19"
@@ -208,7 +218,9 @@ def apply():
     new = new.replace("__FALLBACK__", FALLBACK_BY_VERSION[version])
     print(f"NOTE: patching the vLLM {version}.x form of _get_logits")
 
-    # Try replacing v1 first
+    # Try replacing v1 first. Whatever the release, a v1 block ends on the 0.19
+    # fallback line, so that stays the search string; the line written back in
+    # its place is the one the detected version needs.
     if old_v1_start in content:
         # Find end of v1 block — it ends before the next method or at the fallback line
         idx_start = content.index(old_v1_start)
@@ -233,7 +245,8 @@ def apply():
             f.write(content)
         print("OK: INT8 LM Head v2 patch applied (clean)")
     else:
-        print("FAIL: pattern not found (neither v1 nor clean)")
+        print(f"FAIL: the vLLM {version}.x _get_logits body did not match")
+        print("      Patches are version specific; re-check against your vLLM.")
         sys.exit(1)
 
 

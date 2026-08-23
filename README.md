@@ -549,6 +549,8 @@ The LM Head matrix (vocab 248320 × hidden 3072 ≈ 762M params; **1.5 GB BF16, 
 
 No quality degradation: INT8 per-channel quantization of the output layer preserves top-k token rankings.
 
+> **On vLLM 0.27.x the ~24% BF16 figure no longer holds** — upstream reaches 64% of bandwidth at batch 1 and 86% above it, so the INT8 kernel is a 2.0-2.8x replacement there rather than 3.5x. See [On newer vLLM (0.27.x)](#on-newer-vllm-027x) for the full measurements.
+
 #### v2.4: `@triton.autotune` (default since 2026-05-09, commit `bd16c23`)
 
 The v2 kernel originally hardcoded `BLOCK_M=128, BLOCK_K=256` with Triton-default `num_warps=4, num_stages=2`. A community contributor on the NVIDIA DGX Spark forum noticed the docstring claimed autotune but the decorator was missing — wrapping the same byte-for-byte-identical kernel in `@triton.autotune` over 8 configs (BLOCK_M ∈ {64,128,256}, BLOCK_K ∈ {128,256,512}, num_warps ∈ {4,8}, num_stages ∈ {2,3}) lets Triton pick the best for each `(M, K, NUM_BATCH)` shape. Measured on Qwen3.5-122B/Spark:
@@ -974,7 +976,8 @@ We tested 20+ optimization approaches across speculative decoding, quantization,
 │   └── 06-fla-shape-warning/
 │       └── patch_fla_shape_warning.py        # Remove false short-prompt layout warnings
 ├── tests/
-│   └── test_release_v26.py                   # Maintenance release regressions
+│   ├── test_release_v26.py                   # Maintenance release regressions
+│   └── test_int8_lmhead_versions.py          # INT8 LM Head patch vs vLLM 0.19 / 0.27 forms
 ├── docker/
 │   ├── Dockerfile.v2                        # Main: vLLM + hybrid + INT8 LM Head (baked in)
 │   └── Dockerfile.v2-tq                     # Optional: + TurboQuant (baked in)
